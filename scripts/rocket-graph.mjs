@@ -80,7 +80,7 @@ async function fetchContributions(user, token) {
           const cells = [];
           weeks.forEach((w, col) => w.contributionDays.forEach((d) => {
             const level = LV[d.contributionLevel] ?? 0;
-            if (level > 0) cells.push({ col, row: d.weekday, level });
+            if (level > 0) cells.push({ col, row: d.weekday, level, count: d.contributionCount });
           }));
           return { cols: weeks.length, cells };
         }
@@ -112,7 +112,7 @@ async function fetchContributions(user, token) {
         else if (count >= 3) level = 2;
         else level = 1;
       }
-      cells.push({ col, row, level });
+      cells.push({ col, row, level, count });
     }
   });
   return { cols: 53, cells };
@@ -370,6 +370,62 @@ function cometSymbol() {
   return `<g id="comet">${out}</g>`;
 }
 
+// ───────────────────────── pixel HUD font (3x5) ─────────────────────────
+const PX_FONT = {
+  "0": ["111", "101", "101", "101", "111"],
+  "1": ["010", "110", "010", "010", "111"],
+  "2": ["111", "001", "111", "100", "111"],
+  "3": ["111", "001", "111", "001", "111"],
+  "4": ["101", "101", "111", "001", "001"],
+  "5": ["111", "100", "111", "001", "111"],
+  "6": ["111", "100", "111", "101", "111"],
+  "7": ["111", "001", "001", "010", "010"],
+  "8": ["111", "101", "111", "101", "111"],
+  "9": ["111", "101", "111", "001", "111"],
+  "C": ["111", "100", "100", "100", "111"],
+  "I": ["111", "010", "010", "010", "111"],
+  "M": ["101", "111", "111", "101", "101"],
+  "O": ["111", "101", "101", "101", "111"],
+  "S": ["111", "100", "111", "001", "111"],
+  "T": ["111", "010", "010", "010", "010"],
+  ":": ["000", "010", "000", "010", "000"],
+  " ": ["000", "000", "000", "000", "000"],
+};
+
+function glyphPath(ch, px, ox = 0, oy = 0) {
+  const g = PX_FONT[ch];
+  if (!g) return "";
+  let d = "";
+  for (let r = 0; r < 5; r++) {
+    let c = 0;
+    while (c < 3) {
+      if (g[r][c] !== "1") { c++; continue; }
+      let e = c;
+      while (e + 1 < 3 && g[r][e + 1] === "1") e++;
+      const w = (e - c + 1) * px;
+      d += `M${f2(ox + c * px)} ${f2(oy + r * px)}h${f2(w)}v${f2(px)}h${f2(-w)}z`;
+      c = e + 1;
+    }
+  }
+  return d;
+}
+
+function pixelTextPath(str, px) {
+  let d = "";
+  for (let i = 0; i < str.length; i++) {
+    d += glyphPath(str[i], px, i * 4 * px, 0);
+  }
+  return d;
+}
+
+function digitSymbols(px) {
+  let out = "";
+  for (let d = 0; d <= 9; d++) {
+    out += `<path id="pxd${d}" d="${glyphPath(String(d), px)}"/>`;
+  }
+  return out;
+}
+
 // ───────────────────────── render ─────────────────────────
 function render({ cols, cells }) {
   const { cell, gap, padX, padTop, padBottom, U } = CFG, pitch = cell + gap;
@@ -501,6 +557,8 @@ function render({ cols, cells }) {
   for (const r of order) {
     const isLevel4 = r.c.level === 4;
     const hitRounds = isLevel4 ? 2 : 1;
+    const dayCommits = r.c.count ?? 1;
+    const firstCommits = isLevel4 ? Math.max(1, Math.floor(dayCommits / 2)) : dayCommits;
     const rockHits = [];
 
     for (let round = 0; round < hitRounds; round++) {
@@ -519,7 +577,8 @@ function render({ cols, cells }) {
       const ox = p.x + 24 * Math.cos(a) - side * 5 * Math.sin(a), oy = p.y + 24 * Math.sin(a) + side * 5 * Math.cos(a);
       const dist = Math.max(4, Math.hypot(r.x - ox, r.y - oy) - 6);
       a = Math.atan2(r.y - oy, r.x - ox);
-      const sh = { tf, ox, oy, a, dist, h: tf + dist / BOLT + 0.02, isFirstOfTwo, level: r.c.level };
+      const commits = isLevel4 ? (round === 0 ? firstCommits : Math.max(0, dayCommits - firstCommits)) : dayCommits;
+      const sh = { tf, ox, oy, a, dist, h: tf + dist / BOLT + 0.02, isFirstOfTwo, level: r.c.level, commits };
       shots.push(sh);
       rockHits.push(sh);
     }
@@ -739,6 +798,52 @@ function render({ cols, cells }) {
     [...needSpark].map((s) => sparkSymbol(...s.split(",").map(Number))).join("") +
     fragmentSymbols();
 
+  // ── commit counter HUD (small pixel text, increments on every rock hit)
+  const PX = 1.8;
+  let hudDefs = "", hud = "";
+  if (!flag("no-counter")) {
+    const hitEvents = [...shots].filter((s) => s.commits > 0).sort((a, b) => a.h - b.h);
+    const timeline = [{ t: 0, val: 0 }];
+    let running = 0;
+    for (const sh of hitEvents) {
+      running += sh.commits;
+      const prev = timeline[timeline.length - 1];
+      if (sh.h <= prev.t + 0.0005) {
+        prev.val = running;
+      } else {
+        timeline.push({ t: sh.h, val: running });
+      }
+    }
+    const numDigits = Math.max(3, String(running).length);
+    const label = "COMMITS: ";
+    const hudW = (label.length + numDigits) * 4 * PX - PX;
+    const hudX = r1((W - hudW) / 2), hudY = 16;
+    const digitsX = label.length * 4 * PX;
+
+    hudDefs = digitSymbols(PX);
+    let digitsSvg = "";
+    for (let pos = 0; pos < numDigits; pos++) {
+      const div = 10 ** (numDigits - 1 - pos);
+      const dx = f2(digitsX + pos * 4 * PX);
+      for (let d = 0; d <= 9; d++) {
+        const kt = [], vals = [];
+        let last = null;
+        for (const ev of timeline) {
+          const v = Math.floor(ev.val / div) % 10 === d ? 1 : 0;
+          if (v !== last) { kt.push(ev.t); vals.push(v); last = v; }
+        }
+        kt[0] = 0;
+        if (vals.length === 1 && vals[0] === 0) continue;
+        if (vals.length === 1) {
+          digitsSvg += `<use xlink:href="#pxd${d}" x="${dx}" opacity="${vals[0]}"/>`;
+        } else {
+          digitsSvg += `<use xlink:href="#pxd${d}" x="${dx}" opacity="${vals[0]}"><animate attributeName="opacity" calcMode="discrete" values="${vals.join(";")}" keyTimes="${kt.map(fT).join(";")}" dur="${f4(T)}s" repeatCount="indefinite"/></use>`;
+        }
+      }
+    }
+    hud = `<g transform="translate(${hudX} ${hudY})"><path class="hud-label" d="${pixelTextPath(label, PX)}"/><g class="hud-num">${digitsSvg}</g></g>`;
+  }
+
   // ── background layers
   const lit = new Set(cells.map((c) => `${c.col},${c.row}`));
   let dots = "";
@@ -764,9 +869,13 @@ function render({ cols, cells }) {
 <style>
   .bg-base { fill: url(#bgG); }
   .grid-dot { fill: ${CFG.dot}; opacity: .24; }
+  .hud-label { fill: #8fa3c8; opacity: .88; }
+  .hud-num { fill: #56d364; }
   @media (prefers-color-scheme: light) {
     .bg-base { fill: url(#bgLightG); }
     .grid-dot { fill: ${CFG.dotLight}; opacity: .55; }
+    .hud-label { fill: #485c82; opacity: .9; }
+    .hud-num { fill: #216e39; }
     .star-far { fill: #8a99b5; opacity: .35; }
     .star-mid { fill: #637599; opacity: .5; }
     .star-near { fill: #485c82; opacity: .7; }
@@ -795,6 +904,7 @@ ${stationPaths()}
 ${cometSymbol()}
 ${flameSymbol()}
 ${BOLT_SYMBOLS}
+${hudDefs}
 ${symbols}
 ${frames}
 </defs>
@@ -817,6 +927,7 @@ ${puffs}
 ${rocket}
 ${bolts}
 ${sparks}
+${hud}
 </g>
 </svg>
 `;
